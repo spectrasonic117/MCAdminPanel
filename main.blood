@@ -1,0 +1,207 @@
+namespace mcadmin
+
+priv extern service Mac {
+    priv fn open() -> i32 = "mc_open"
+    priv fn close() = "mc_close"
+    priv fn key(command: i32) -> i32 = "mc_key"
+    priv fn input(mut buf: [u8]) -> u64 = "mc_input"
+    priv fn line(mut buf: [u8]) -> u64 = "mc_line"
+    priv fn plain(line: [u8], mut buf: [u8]) -> u64 = "mc_plain"
+    priv fn start(ram: u64, args: [u8]) -> i32 = "mc_start"
+    priv fn send(cmd: [u8]) -> i32 = "mc_send"
+    priv fn ended() -> i32 = "mc_ended"
+    priv fn frame() -> u64 = "mc_frame"
+    priv fn row(y: u64, color: i32, text: [u8]) = "mc_row"
+}
+
+priv fn update(line: str, mut players: Vec<str>, mut state: str) {
+    if line.contains("Server empty for") && line.contains("pausing") { state = "Pausado" }
+    if line.contains("Resuming server") || line.contains("Done (") { state = "En línea" }
+    let parts = line.split(": ")
+    if parts.len() < 2 { return }
+    let words = parts[parts.len() - 1].split(" ")
+    if words.len() < 4 || words[2] != "the" || words[3] != "game" { return }
+    let name = words[0].clone()
+    if name.len() < 3 || name.len() > 16 { return }
+    for c in name.chars() {
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return }
+    }
+    if words[1] == "joined" {
+        if !players.contains(name) { players.push(move name) }
+        state = "En línea"
+    } else if words[1] == "left" {
+        players = players.filter { p => p != name }
+    }
+}
+
+priv fn history(offset: u64, total: u64, height: u64, key: i32) -> u64 {
+    let limit = if total > height { total-height } else { 0 }
+    let step = if key == 7 || key == 8 { height } else if key == 15 || key == 16 { 3 } else { 1 }
+    if key == 13 { return limit }
+    if key == 14 { return 0 }
+    let next = offset
+    if key == 7 || key == 11 || key == 15 { next += step }
+    if key == 8 || key == 12 || key == 16 { next = if offset > step { offset-step } else { 0 } }
+    if next > limit { limit } else { next }
+}
+
+priv fn stop_failed(line: str) -> bool {
+    line.trim().ends_with("[Server thread/ERROR]: Command exception: /stop")
+}
+
+priv fn panel() needs { Mac } {
+    let buf = Vec.filled<u8>(16384, 0)
+    let logs: Vec<str> = ["F1 inicia server.jar en la carpeta actual. Escribe comandos y pulsa Enter."]
+    let players: Vec<str> = []
+    let state = "Offline"
+    let ram: u64 = 2
+    let active: u64 = 0
+    let args = ""
+    let mode = "Comando"
+    let restart = false
+    let quit = false
+    let stopping = false
+    let scroll: u64 = 0
+    let previous = logs.len()
+    loop {
+        for _ in 0..256 {
+            let n = Mac.line(mut buf)
+            if n == 0 { break }
+            let line = std.text.from_utf8(buf.slice(0,n)) ?? "[línea no UTF-8]"
+            let size = Mac.plain(line,mut buf)
+            let plain = std.text.from_utf8(buf.slice(0,size)) ?? ""
+            update(plain, mut players, mut state)
+            logs.push(move line)
+            if stopping && stop_failed(plain) {
+                stopping = false
+                restart = false
+                quit = false
+                logs.push("[ERROR] Paper rechazó stop. Pulsa F2 para reintentar.")
+            }
+        }
+        if active > 0 && Mac.ended() != 0 {
+            active = 0
+            players.clear()
+            stopping = false
+            state = "Offline"
+            logs.push("Proceso finalizado")
+        }
+        if quit && active == 0 { break }
+        if restart && active == 0 {
+            restart = false
+            players.clear()
+            let result = Mac.start(ram,args)
+            if result == 0 {
+                active = ram
+                state = "Iniciando"
+                logs.push("java -Xms${ram}G -Xmx${ram}G $args -jar server.jar nogui")
+            } else if result == -1 { logs.push("No se puede leer server.jar en esta carpeta") }
+            else if result == -2 { logs.push("Argumentos JVM inválidos: revisa comillas y cantidad") }
+            else { logs.push("No se pudo iniciar Java (error $result). Revisa PATH.") }
+        }
+        let height = Mac.frame()
+        if scroll > 0 { scroll += logs.len()-previous }
+        if logs.len() > 2200 { logs = logs.slice(logs.len()-2000, logs.len()) }
+        previous = logs.len()
+        scroll = history(scroll,previous,height,0)
+        let status = if stopping { "Apagando" } else { state.clone() }
+        let tone: i32 = if status == "En línea" { 5 } else if status == "Offline" { 3 } else { 4 }
+        Mac.row(0,tone,"● $status")
+        Mac.row(1,2,if scroll == 0 { "EN VIVO  ↑↓ Scroll" } else { "↑ $scroll  ·  End: directo" })
+        Mac.row(2,2,"Heap JVM  $active GB  →  $ram GB al reiniciar  ·  ${if args.is_empty() { "JVM por defecto" } else { args.clone() }}")
+        Mac.row(3,2,"Jugadores  ${players.len()}   ${std.text.join(players, ", ")}")
+        let end = logs.len()-scroll
+        let first = if end > height { end-height } else { 0 }
+        for i in first..end {
+            let line = logs[i].clone()
+            let color: i32 = if line.contains("ERROR") || line.contains("Exception") { 3 } else if line.contains("WARN") { 4 } else { 0 }
+            Mac.row(4+i-first,color,line)
+        }
+        Mac.row(height+4,1,"F1 Iniciar/Reiniciar   F2 Parar   F4 Test   F5 RAM   F6 JVM   Esc Cancelar   PgUp/PgDn Historial   Q Salir")
+        let n = Mac.input(mut buf)
+        let input = std.text.from_utf8(buf.slice(0,n)) ?? ""
+        Mac.row(height+5,2,"$mode  ›  $input")
+        let key = Mac.key(if mode == "Comando" { 1 } else { 0 })
+        scroll = history(scroll,previous,height,key)
+        if key == 5 { mode = "RAM en GB" }
+        if key == 6 { mode = "Argumentos JVM" }
+        if key == 9 { mode = "Comando" }
+        if key == 4 {
+            let verb = if players.contains("FantasmaBot") { "left" } else { "joined" }
+            let line = "[Test]: FantasmaBot $verb the game"
+            update(line, mut players, mut state)
+            logs.push(move line)
+        }
+        if key == 10 {
+            let value = input.trim()
+            if mode == "RAM en GB" {
+                let gb = std.num.parse_u64(value) ?? 0
+                if gb > 0 { ram = gb } else { logs.push("RAM sin cambios: usa un entero positivo") }
+            } else if mode == "Argumentos JVM" { args = value.clone() }
+            else if !value.is_empty() {
+                if active == 0 { logs.push("Servidor offline") }
+                else if Mac.send(value) != 0 { logs.push("No se pudo enviar el comando") }
+                else { logs.push("> $value") }
+            }
+            scroll = 0
+            mode = "Comando"
+        }
+        if key == 1 || key == 2 || key == 3 {
+            quit = quit || key == 3
+            restart = key == 1 && !quit
+            scroll = 0
+            if active > 0 && !stopping {
+                if Mac.send("stop") == 0 { stopping = true }
+                else {
+                    restart = false
+                    quit = false
+                    logs.push("Error al enviar stop. Pulsa F2 para reintentar.")
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Mac } {
+        if Mac.open() != 0 { return 1 }
+        panel()
+        Mac.close()
+    }
+    0
+}
+
+test "solo el error de stop permite reintentar el apagado" {
+    assert stop_failed("[09:47:31] [Server thread/ERROR]: Command exception: /stop")
+    assert !stop_failed("[Server thread/ERROR]: Command exception: /stopwatch")
+    assert !stop_failed("[Server thread/INFO]: Stopping server")
+}
+
+test "colores sin alterar los nombres de jugadores" {
+    provide { Mac } {
+        let buf = Vec.filled<u8>(128,0)
+        let n = Mac.plain("§a[INFO]§r: \x1b[38;2;220;34;60mAlex\x1b[0m joined the game",mut buf)
+        let plain = std.text.from_utf8(buf.slice(0,n)) ?? ""
+        assert plain == "[INFO]: Alex joined the game"
+    }
+}
+
+test "historial limitado y regreso al directo" {
+    assert history(0,12,10,7) == 2
+    assert history(0,20,10,15) == 3
+    assert history(3,20,10,16) == 0
+    assert history(8,20,10,14) == 0
+    assert history(0,5,10,11) == 0
+}
+
+test "jugadores y pausa" {
+    let players: Vec<str> = []
+    let state = "Offline"
+    update("[INFO]: Alex joined the game", mut players, mut state)
+    update("[INFO]: Alex joined the game", mut players, mut state)
+    assert players.len() == 1
+    update("[INFO]: Alex left the game", mut players, mut state)
+    assert players.is_empty()
+    update("Server empty for 60 seconds, pausing", mut players, mut state)
+    assert state == "Pausado"
+}

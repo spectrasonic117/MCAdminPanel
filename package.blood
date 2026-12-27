@@ -1,0 +1,9 @@
+Package {
+    name: "mcadmin"
+    version: "0.1.0"
+    entry: "mcadmin.main"
+    ffi: Ffi {
+        symbols: ["mc_*"]
+        macos: Link { c_sources: ["mac.c"], libs: ["ncurses"] }
+    }
+}
